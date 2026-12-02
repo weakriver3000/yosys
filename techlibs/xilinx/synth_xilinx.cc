@@ -22,9 +22,103 @@
 #include "kernel/celltypes.h"
 #include "kernel/rtlil.h"
 #include "kernel/log.h"
+#include "kernel/ff.h"
+
+#include <cctype>
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
+
+static bool has_xilinx_async_reg(const RTLIL::AttrObject &object, const RTLIL::Module *module)
+{
+	for (const auto &[name, value] : object.attributes) {
+		std::string key = module->design->twines().unescaped_str(name);
+		std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+		if (key != "async_reg")
+			continue;
+		if (value.flags & RTLIL::CONST_FLAG_STRING) {
+			std::string text = value.decode_string();
+			std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+			if (text == "true")
+				return true;
+		} else if (value.as_bool()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static pool<SigBit> xilinx_async_reg_bits(Module *module, const SigMap &sigmap)
+{
+	pool<SigBit> bits;
+	for (auto wire : module->wires())
+		if (has_xilinx_async_reg(*wire, module))
+			for (auto bit : sigmap(wire))
+				if (bit.wire)
+					bits.insert(bit);
+	return bits;
+}
+
+static void normalize_async_regs(Design *design)
+{
+	auto async_cells = RTLIL::Selection::EmptySelection(design);
+	for (auto module : design->selected_modules()) {
+		SigMap sigmap(module);
+		FfInitVals initvals(&sigmap, module);
+		auto async_outputs = xilinx_async_reg_bits(module, sigmap);
+		for (auto cell : module->selected_cells()) {
+			const bool builtin_ff = cell->is_builtin_ff();
+			if (!builtin_ff && !cell->type.in(ID(FDRE), ID(FDRE_1), ID(FDSE), ID(FDSE_1),
+					ID(FDCE), ID(FDCE_1), ID(FDPE), ID(FDPE_1)))
+				continue;
+			if (!cell->hasPort(ID::Q))
+				continue;
+
+			if (!has_xilinx_async_reg(*cell, module)) {
+				auto outputs = sigmap(cell->getPort(ID::Q));
+				std::vector<int> protected_bits, other_bits;
+				for (int i = 0; i < GetSize(outputs); i++)
+					(async_outputs.count(outputs[i]) ? protected_bits : other_bits).push_back(i);
+				if (protected_bits.empty())
+					continue;
+				if (builtin_ff && !other_bits.empty()) {
+					FfData ff(&initvals, cell);
+					auto protected_ff = ff.slice(protected_bits);
+					auto other_ff = ff.slice(other_bits);
+					ff.remove();
+					other_ff.emit();
+					cell = protected_ff.emit();
+				}
+			}
+			async_cells.select(module, cell);
+		}
+	}
+	if (!async_cells.empty())
+		Pass::call_on_selection(design, async_cells, "setattr -set ASYNC_REG \"TRUE\"");
+}
+
+static void add_async_reg_barriers(Design *design)
+{
+	const auto async_reg = design->twines().find("\\ASYNC_REG");
+	for (auto module : design->selected_modules()) {
+		SigMap sigmap(module);
+		FfInitVals initvals(&sigmap, module);
+		for (auto cell : module->selected_cells()) {
+			if (cell->get_string_attribute(async_reg) != "TRUE" || !cell->hasPort(ID::Q))
+				continue;
+			auto output = cell->getPort(ID::Q);
+			if (output.empty() || std::any_of(output.begin(), output.end(), [](SigBit bit) { return !bit.wire; }))
+				continue;
+			auto driver = module->addWire(NEW_ID, GetSize(output));
+			auto init = initvals(output);
+			initvals.remove_init(output);
+			if (!init.is_fully_undef())
+				driver->attributes[ID::init] = init;
+			cell->setPort(ID::Q, driver);
+			module->addBarrier(NEW_ID, driver, output);
+		}
+	}
+}
 
 struct SynthXilinxPass : public ScriptPass
 {
@@ -357,10 +451,8 @@ struct SynthXilinxPass : public ScriptPass
 				run("check");
 				run("flatten", "(with '-flatten')");
 			}
-			run("setattr -set ASYNC_REG \"TRUE\" "
-				"a:ASYNC_REG=1 a:ASYNC_REG=[Tt][Rr][Uu][Ee] "
-				"a:async_reg=1 a:async_reg=[Tt][Rr][Uu][Ee] %u %u %u "
-				"%ci*:+[Q] c:* %i");
+			if (active_design && !help_mode)
+				normalize_async_regs(active_design);
 			if (active_design)
 				active_design->scratchpad_unset("tribuf.added_something");
 			run("tribuf -logic");
@@ -373,7 +465,8 @@ struct SynthXilinxPass : public ScriptPass
 			run("opt -nodffe -nosdff");
 			run("fsm");
 			run("opt");
-			run("optbarriers -noconns a:ASYNC_REG=TRUE c:* %i %co1:+[Q] w:* %i");
+			if (active_design && !help_mode)
+				add_async_reg_barriers(active_design);
 			if (help_mode)
 				run("wreduce [-keepdc]", "(option for '-widemux')");
 			else
